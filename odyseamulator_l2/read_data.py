@@ -41,11 +41,38 @@ def load_model(path_model: str, start: datetime.datetime,
     #    model.drop_vars(key)
     strstart = datetime.datetime.strftime(start, '%Y-%m-%d')
     strend = datetime.datetime.strftime(end, '%Y-%m-%d')
-    model = model.sel(time=slice(strstart, strend))
+    model = select_time(model, start, end)
     logger.info(f'simulation for [{strstart}, {strend}] period')
-    logger.debug(f'model starts at f{model["time"][0]}')
-    logger.debug(f'model ends at f{model["time"][-1]}')
+    logger.debug(f'model starts at {model["time"].values[0]}')
+    logger.debug(f'model ends at {model["time"].values[-1]}')
     return model
+
+
+def select_time(model: xarray.Dataset, start: datetime.datetime,
+                end: datetime.datetime) -> xarray.Dataset:
+    """Keep the time steps of the model needed to interpolate it from the
+    start day to the end day, both included: the steps of these days, the
+    last step before and the first step after. Without these two, there is
+    nothing to interpolate with before the first step and after the last step
+    of the period (a whole day for a daily model)."""
+    day_start = numpy.datetime64(start.strftime('%Y-%m-%d'), 'ns')
+    day_end = (numpy.datetime64(end.strftime('%Y-%m-%d'), 'ns')
+               + numpy.timedelta64(1, 'D'))
+    time = model['time'].values
+    if time.dtype.kind != 'M':
+        # not a numpy calendar (360 days, no leap...): selection on labels
+        return model.sel(time=slice(start.strftime('%Y-%m-%d'),
+                                    end.strftime('%Y-%m-%d')))
+    first = max(int(numpy.searchsorted(time, day_start, side='right')) - 1, 0)
+    last = min(int(numpy.searchsorted(time, day_end, side='left')),
+               len(time) - 1)
+    if len(time) == 0 or time[last] < day_start or time[first] > day_end:
+        raise ValueError(f'No model data between {start} and {end}')
+    if time[first] > day_start or time[last] < day_end:
+        logger.warning(f'Model covers {time[first]} to {time[last]} only, '
+                       f'simulation asked from {day_start} to {day_end}: '
+                       'passes outside of the model period will be empty')
+    return model.isel(time=slice(first, last + 1))
 
 
 def wrap_longitude(data: xarray.DataArray, name: str) -> xarray.DataArray:

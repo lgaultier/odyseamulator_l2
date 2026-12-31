@@ -24,21 +24,41 @@ Installation is completed via pip. Clone this repository and navigate to odyseam
 The parameter-file contains Information regarding the satellite configuration
 (orbits, instrumental noise) and the OGCM model that will be used as an input.
 
+A cycle is made of `NPASS` passes (`NPASS` is set in the configuration file).
+Pass 0 is the first descending pass after `start_time`: even passes are
+descending and odd passes are ascending. Cycles `first_cycle` to
+`last_cycle - 1` are generated, and files are named
+`[pattern_out]_c[cycle]_p[pass in the cycle].nc`. The `repeat_cycle` parameter
+sets what a cycle is:
+
+- `repeat_cycle = True` (default): repeat orbit. Every cycle replays the first
+  `NPASS` passes of the orbit file, with the time shifted by
+  `NSEC_CYCLE - DRIFT_CYCLE` seconds per cycle (configuration file). The ground
+  track is the same in all cycles and the simulation can last longer than the
+  orbit file.
+- `repeat_cycle = False`: the orbit file is followed without repeating. Cycle
+  `c` is made of the passes `c * NPASS` to `(c + 1) * NPASS - 1` of the orbit
+  file, at their own time, so the ground track drifts as the orbit does.
+  `NSEC_CYCLE` is not used. The simulation stops at `end_time` or at the end of
+  the orbit file.
+
+In both cases the model has to cover the time of the generated cycles and
+`end_time` has to be after the last one.
+
 
 
 
 ## Dependencies
 
->xarray,
-netCDF4,
+>numpy,
 scipy,
-numpy,
-pandas,
+xarray,
+netCDF4,
+dask,
 pyyaml,
-cartopy (for plotting only)
 tqdm
 
+They are installed by pip from `requirements.txt`. `pytest` is needed to run
+the tests:
 
-
-
-
+>pytest tests

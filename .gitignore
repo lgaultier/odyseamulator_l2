@@ -131,3 +131,12 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+\n
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+.fseventsd

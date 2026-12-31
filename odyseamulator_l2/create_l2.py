@@ -64,6 +64,10 @@ def init_parameters(params):
     params.ecef = getattr(params, 'ecef', True)
     params.altitude = getattr(params, 'altitude', 650000)
     params.pickle_swath = getattr(params, 'pickle_swath', None)
+    # True: all cycles replay the first NPASS passes of the orbit, shifted in
+    # time. False: the orbit is followed, cycle c is made of the passes
+    # [c * NPASS, (c + 1) * NPASS[ of the orbit file.
+    params.repeat_cycle = getattr(params, 'repeat_cycle', True)
     return None
 
 
@@ -118,12 +122,14 @@ def load_orbit(orbit_fname: str, config_fname: str,
                start_time: datetime.datetime, end_time: datetime.datetime,
                year_ref: Optional[int] = 2020,
                bounding_box: Optional[list] = [-180, 180, -90, 90],
-               ecef=True, alt=650000
+               ecef=True, alt=650000, first_pass: Optional[int] = 0,
+               last_pass: Optional[int] = None
                ) -> xarray.Dataset:
     odysea = OdyseaSwath(orbit_fname=orbit_fname, config_fname=config_fname,
                          year_ref=year_ref, alt=alt, ecef=ecef)
     orbits = odysea.getOrbits(start_time=start_time, end_time=end_time,
-                              bounding_box=bounding_box)
+                              bounding_box=bounding_box,
+                              first_pass=first_pass, last_pass=last_pass)
     return orbits
 
 
@@ -304,10 +310,14 @@ def generate_pass(params, i: int, c: int, o: xarray.Dataset,
     o_out = interp_model(o, model, params.bounding_box, var_current[0],
                          var_current[1], wind=False, asc=asc,
                          arakawa=params.arakawa_model)
+    # Sign of the across and along track components: across track positive
+    # eastward and along track positive northward for all passes. Across
+    # track is computed toward increasing cross_track indices (left of the
+    # track), which is westward for an ascending pass.
     if asc is True:
-        signu = 1
-    else:
         signu = -1
+    else:
+        signu = 1
     wind_o = None
     if o_out is not None:
         if wind_data is not None:
@@ -392,10 +402,14 @@ def run(parameter_file:str, first_cycle: int, last_cycle: int):
     logger.debug(f'load configuration{params.config_file}')
     with open(params.config_file, 'r') as ymlfile:
         cfg = yaml.load(ymlfile, Loader=yaml.FullLoader)
-    missing = [k for k in ('NPASS', 'NSEC_CYCLE') if k not in cfg]
+    repeat_cycle = params.repeat_cycle
+    # the duration of a cycle is only needed to shift repeated cycles in time
+    required = ('NPASS', 'NSEC_CYCLE') if repeat_cycle else ('NPASS',)
+    missing = [k for k in required if k not in cfg]
     if missing:
         raise KeyError(f'{", ".join(missing)} missing in configuration file '
                        f'{params.config_file}')
+    npass = cfg['NPASS']
     drift_cycle = cfg.get('DRIFT_CYCLE', 0)
     wind_data = None
     if params.path_wind is not None:
@@ -415,6 +429,15 @@ def run(parameter_file:str, first_cycle: int, last_cycle: int):
         vradial_interpolator = generate_interpolator(params.lut_fn,
                                                      key=params.sigma_vr)
     for cycle in range(first_cycle, last_cycle):
+        if repeat_cycle:
+            # replay the first npass passes, shifted in time
+            start = 0
+            dtime = (cfg['NSEC_CYCLE'] - drift_cycle) * cycle
+        else:
+            # follow the orbit: next npass passes, at their own time
+            start = cycle * npass
+            dtime = 0
+        stop = start + npass
         if use_saved:
             # sample_time is shifted in place below, so each cycle needs a
             # fresh copy of the saved orbits
@@ -427,12 +450,9 @@ def run(parameter_file:str, first_cycle: int, last_cycle: int):
                                  params.start_time, params.end_time,
                                  year_ref=params.year_ref, alt=params.altitude,
                                  ecef=params.ecef,
-                                 bounding_box=params.bounding_box)
+                                 bounding_box=params.bounding_box,
+                                 first_pass=start, last_pass=stop)
         os.makedirs(params.path_out, exist_ok=True)
-        start = 0 #* npass
-        stop = cfg['NPASS']  #* npass + 1
-        # TODO re(params.start_time.year - params.stop_time.year)move tqdm for TREX 
-        dtime = 0
         logger.debug(f'Process orbits from {start} to {stop}')
         # A cycle is made of the pass numbers [start, stop[. Passes outside
         # of the bounding box are numbered but not yielded, so stop on the
@@ -444,23 +464,19 @@ def run(parameter_file:str, first_cycle: int, last_cycle: int):
         if logger.getEffectiveLevel() < logging.ERROR:
             loop_orbit = tqdm.tqdm(loop_orbit)
         logger.debug('Start processing orbit')
+        npass_done = 0
         for o in loop_orbit:
-            dtime = (cfg['NSEC_CYCLE'] - drift_cycle)* cycle
-            total_pass = o['number_of_pass'].data[0]
-            i = total_pass
+            total_pass = int(o['number_of_pass'].data[0])
+            # number of the pass in the cycle, used in the file name
+            i = total_pass - start
             c = cycle
-            #o['lon'].values = o['lon'].values
-            # - dlon_m /(111110 * numpy.cos(numpy.deg2rad(o['lat'])))
             o['sample_time'].values = o['sample_time'].values + numpy.timedelta64(abs(int(dtime)), 's')
             o.attrs['time_coverage_start'] = numpy.datetime_as_string(o['sample_time'].values[0, 0])
             o.attrs['time_coverage_end'] = numpy.datetime_as_string(o['sample_time'].values[-1, -1])
             logger.debug(f'processing cycle {c} pass {i}, time start at {o["sample_time"].data[0, 0]}')
-            #if (c * npass) > norbits:
-            #    dlon_m = dlon_m + delta_lon_1y
-            #    norbits+= norbits
-            #    dtime += o['sample_time'][-1]
-            #    break
-            if i%2 == 0:
+            # even passes are descending, odd passes are ascending: pass 0
+            # is the first descending pass after start_time (getOrbits)
+            if total_pass%2 == 0:
                 asc = False
             else:
                 asc = True
@@ -468,8 +484,10 @@ def run(parameter_file:str, first_cycle: int, last_cycle: int):
                           vradial_interpolator,
                           params.var_current, params.var_wind,
                           asc=asc)
+            npass_done += 1
             logger.info(f'pass {i} cycle {c} generated')
-
-    #        if i >= npass:
-    #            c = c + 1
-    #            i = 0
+        if npass_done == 0:
+            logger.warning(f'No pass generated for cycle {cycle}: passes '
+                           f'{start} to {stop - 1} are outside of the '
+                           'bounding box or after the end of the orbit file '
+                           'or of end_time')

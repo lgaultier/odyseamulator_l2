@@ -43,6 +43,11 @@ start_time = datetime.datetime.strptime('2020-01-22:00','%Y-%m-%d:%H')
 end_time = datetime.datetime.strptime('2021-01-23:00','%Y-%m-%d:%H')
 path_model = '/mnt/data/mitgcm/SSC/*.nc'
 bounding_box = [-180, 180, -90, 90]
+# True: every cycle replays the first NPASS passes of the orbit file, shifted
+# by NSEC_CYCLE (repeat orbit, any number of years).
+# False: the orbit file is followed without repeating, cycle c is made of the
+# passes [c * NPASS, (c + 1) * NPASS[ at their own time.
+repeat_cycle = True
 
 # Output path
 pattern_out = f'odysea_l3_global_mitgcm_conf{conf}'

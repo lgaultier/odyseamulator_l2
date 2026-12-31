@@ -432,7 +432,8 @@ class OdyseaSwath:
             self.coarse_s = orbit_out['coarse_s']
 
     def getOrbits(self, start_time, end_time, set_azimuth=True,
-                  bounding_box=[-180, 180, -90, 90]):
+                  bounding_box=[-180, 180, -90, 90], first_pass=0,
+                  last_pass=None):
         """
         Return an iterator that contains xarray datasets, each dataset
             representing a single Odysea orbit, with the full iterator
@@ -442,6 +443,13 @@ class OdyseaSwath:
             start_time (np.datetime64): start time for first orbit
             end_time (np.array): end time for last orbit (modulo down to
                                  orbital period). No partial orbits.
+            first_pass (int): number of the first pass to compute. Pass 0
+                              is the first descending pass after start_time:
+                              even passes are descending, odd passes are
+                              ascending.
+            last_pass (int): passes are computed up to last_pass - 1, all
+                             of them if None. The swath of the passes out of
+                             [first_pass, last_pass[ is not computed.
         Returns:
            ds: iterator containing orbit objects, each generated at the time
                of __next__ call.
@@ -464,6 +472,17 @@ class OdyseaSwath:
         end_index = _index[0][-1]
 
         valid_orbit_cut_points = self.orbit_cut_points[(self.orbit_cut_points > start_index) & (self.orbit_cut_points < end_index)]
+        # Rule: even passes are descending, odd passes are ascending. Pass 0
+        # is therefore the first descending pass after start_time: if the
+        # first cut point is a southern extremum (start of an ascending
+        # pass), the numbering starts at the next one.
+        if len(valid_orbit_cut_points) > 1:
+            z_first = self.coarse_z[valid_orbit_cut_points[0]]
+            z_second = self.coarse_z[valid_orbit_cut_points[1]]
+            if z_first < z_second:
+                logger.info('First pass after start_time is ascending, '
+                            'pass 0 is the next (descending) one')
+                valid_orbit_cut_points = valid_orbit_cut_points[1:]
         pass_total = 0
         for idx_orbit,orbit_start in enumerate(valid_orbit_cut_points):
 
@@ -473,13 +492,23 @@ class OdyseaSwath:
                 break  # end_idx = len(self.time_stamp_vector_coarse)
             else:
                 end_idx = valid_orbit_cut_points[idx_orbit+1]
+            if last_pass is not None and pass_total >= last_pass:
+                break
+            if pass_total < first_pass:
+                pass_total += 1
+                continue
             logger.debug(f'Processing swath {pass_total}')
 
-            ds = self.getOrbitSwath(self.coarse_x[start_idx:end_idx],
-                                    self.coarse_y[start_idx:end_idx],
-                                    self.coarse_z[start_idx:end_idx],
-                                    self.time_stamp_vector_coarse[start_idx:end_idx],
-                                    self.coarse_s[start_idx:end_idx],
+            # The pass goes up to the first point of the next pass, included:
+            # without it the track between the last point of a pass and the
+            # first point of the next one (one time step of the orbit file)
+            # is in none of them.
+            pass_slice = slice(start_idx, end_idx + 1)
+            ds = self.getOrbitSwath(self.coarse_x[pass_slice],
+                                    self.coarse_y[pass_slice],
+                                    self.coarse_z[pass_slice],
+                                    self.time_stamp_vector_coarse[pass_slice],
+                                    self.coarse_s[pass_slice],
                                     pass_total = pass_total,
                                     write=False,
                                     bounding_box=bounding_box)
