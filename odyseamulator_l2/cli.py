@@ -25,8 +25,6 @@
 
 import argparse
 import logging
-import datetime
-import os
 
 import odyseamulator_l2.create_l2 as create_l2
 import odyseamulator_l2.save_swath as save_swath

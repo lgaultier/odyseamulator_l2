@@ -16,7 +16,6 @@
 
 """Build and install the odyseamulator_l2 package."""
 
-from distutils.core import setup
 from setuptools import setup, find_packages
 import os
 import sys
@@ -66,7 +65,6 @@ setup(
       keywords=metadata['__keywords__'],
       packages=find_packages(),
       install_requires=requirements,
-      setup_require=(),
       entry_points={'console_scripts': cmds},
-      package_data={'odyseamulator-l2': ['orbit_files/*.npz', 'uncertainty_tables/*.npz']}
+      package_data={'odyseamulator_l2': ['orbit_files/*.npz', 'uncertainty_tables/*.npz']}
 )

@@ -1,12 +1,6 @@
 import numpy as np
-import scipy
-import os
-#from numba import jit
-from scipy import stats
-
-import os
-
 from scipy.interpolate import UnivariateSpline
+from scipy.ndimage import gaussian_filter
 
 
 def splineFactory(x, y, smoothing=.1):
@@ -41,7 +35,8 @@ def computeEncoderByXT(cross_track):
     """
     Compute the expected encoder angle from cross-track location
     Returns encoder_angle_fore, encoder_angle aft, the forward and backward
-    looking samples. Degrees clockwise from the velocity vector.
+    looking samples. Degrees counter-clockwise from the velocity vector
+    (positive cross-track is on the left of the track).
     """
     encoder_angle_fore = normalizeTo180(90 - 180/np.pi*np.arccos(cross_track/np.max(cross_track)))
     encoder_angle_aft = normalizeTo180(180 - encoder_angle_fore)
@@ -58,6 +53,15 @@ def getBearing(platform_latitude, platform_longitude):
               - np.sin(platform_latitude[0:-d])
               * np.cos(platform_latitude[d::]) * np.cos(lon_diff))
     pf_velocity_dir = np.arctan2(X,Y) * 180/np.pi
+    # no previous point for the first element: extrapolate it from the next
+    # two instead of leaving it at 0 (north)
+    if len(pf_velocity_dir) > 2:
+        dbearing = np.mod(pf_velocity_dir[2] - pf_velocity_dir[1] + 180,
+                          360) - 180
+        pf_velocity_dir[0] = np.mod(pf_velocity_dir[1] - dbearing + 180,
+                                    360) - 180
+    elif len(pf_velocity_dir) > 1:
+        pf_velocity_dir[0] = pf_velocity_dir[1]
     return pf_velocity_dir
 
 
@@ -66,33 +70,24 @@ def localSTD(inpt,sigma):
     inpt[np.abs(inpt)>1] = np.nan
     inpt[np.isnan(inpt)] = 0
 
-    u = scipy.ndimage.filters.gaussian_filter(np.copy(inpt), sigma=sigma)
-    u2 = scipy.ndimage.filters.gaussian_filter(np.copy(inpt)**2, sigma=sigma)
+    u = gaussian_filter(np.copy(inpt), sigma=sigma)
+    u2 = gaussian_filter(np.copy(inpt)**2, sigma=sigma)
     std = np.sqrt(u2 - u**2)
     return std
 
 
 def normalizeTo180(angle):
-    # note this strange logic was originally to use numba JIT
-    for idx,ang in np.ndenumerate(angle):
-        ang =  ang % 360
-        ang = (ang + 360) % 360
-        if ang > 180:
-            ang -= 360
-        angle[idx] = ang
-    return angle
+    """Wrap angles in degrees to ]-180, 180]. Arrays are modified in place,
+    as the element by element version did."""
+    out = np.mod(angle, 360)
+    out = np.where(out > 180, out - 360, out)
+    if isinstance(angle, np.ndarray) and angle.flags.writeable:
+        angle[...] = out
+        return angle
+    return out
 
 
-#@jit(nopython=True)
-def normalizeTo180Jit(angle):
-
-    for idx,ang in np.ndenumerate(angle):
-        ang =  ang % 360
-        ang = (ang + 360) % 360
-        if ang > 180:
-            ang -= 360
-        angle[idx] = ang
-    return angle
+normalizeTo180Jit = normalizeTo180
 
 
 def normalizeTo360(angle):
@@ -104,23 +99,6 @@ def normalizeTo360(angle):
 def fixLon(ds):
     ds['lon'].values = normalizeTo180(ds['lon'].values)
     return ds
-
-
-def toUTM(target_lon, target_lat):
-    lonlat_epsg=4326  # This WGS 84 lat/lon
-    xy_epsg=3857      # default google projection
-
-    lonlat_epsg = lonlat_epsg
-    lonlat_crs = CRS(lonlat_epsg)
-    xy_epsg = xy_epsg
-    xy_crs = CRS(xy_epsg)
-
-    lonlat_to_xy = Transformer.from_crs(lonlat_crs,
-                                         xy_crs,
-                                         always_xy=True)
-
-    target_x, target_y = lonlat_to_xy.transform(target_lon, target_lat)
-    return target_x, target_y
 
 
 def stressToWind(stress_magnitude):

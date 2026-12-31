@@ -5,8 +5,6 @@ Numpy
 Scipy
 xarray
 pyyaml
-matplotlib
-cartopy
 tqdm
 netCDF4
 dask

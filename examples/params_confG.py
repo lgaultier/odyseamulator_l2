@@ -13,9 +13,8 @@ config_file = os.path.join(workdir, conf, f'wacm_sampling_config_Conf{conf}.py')
 #lut_dir = os.path.join(workdir, 'uncertainty_tables')
 lut_dir = os.path.join(workdir, conf)
 
-wind_norm = 7
+wind_speed = 7
 wind_dir = 0
-wind_path = '/mnt/data/mitgcm/wind10m/*.nc'
 path_wind = '/mnt/data/mitgcm/wind10m/*.nc'
 var_wind = ('geo5_u10m', 'geo5_v10m')
 var_current = ('SSU', 'SSV')

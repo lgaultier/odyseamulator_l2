@@ -26,9 +26,7 @@ import logging
 from scipy.interpolate import RegularGridInterpolator
 from typing import Optional, Tuple
 
-logger = logging.getLogger()
-handler = logging.StreamHandler()
-logger.addHandler(handler)
+logger = logging.getLogger(__name__)
 
 ATTR_VARS = metadata.VARIABLES
 ATTR_GEO = metadata.GEOMETRY
@@ -59,12 +57,21 @@ def init_parameters(params):
     params.var_current = getattr(params, 'var_current', ('SSU', 'SSV'))
     params.dic_coord = getattr(params, 'dic_coord', {})
     params.dic_coord_wind = getattr(params, 'dic_coord_wind', {})
-    params.bounding_box = getattr(params, 'bounding_box', {})
+    params.bounding_box = getattr(params, 'bounding_box',
+                                  [-180, 180, -90, 90])
     params.arakawa_model = getattr(params, 'arakawa_model', False)
     params.arakawa_wind = getattr(params, 'arakawa_wind', False)
     params.ecef = getattr(params, 'ecef', True)
     params.altitude = getattr(params, 'altitude', 650000)
+    params.pickle_swath = getattr(params, 'pickle_swath', None)
     return None
+
+
+def load_saved_swath(save_file: str) -> dict:
+    """Load orbits and noise interpolator saved by backup_orbit."""
+    import pickle
+    with open(save_file, 'rb') as f:
+        return pickle.load(f)
 
 
 def vradialSTDLookup(wind_speed: numpy.ndarray, wind_dir: numpy.ndarray,
@@ -73,8 +80,10 @@ def vradialSTDLookup(wind_speed: numpy.ndarray, wind_dir: numpy.ndarray,
     relative_azimuth = numpy.mod((numpy.mod(wind_dir + 180, 360) - 180
                                   - numpy.mod(azimuth +360, 360)) + 180, 360) - 180
     encoder_norm = numpy.mod(encoder_angle + 180, 360) - 180
-    wind_speed[wind_speed>19] = 19
-    interp = vradial_interpolator((wind_speed.flatten(),
+    # clip to stay inside the lookup table, on a copy so that the wind speed
+    # given by the caller (and saved in the output) is left untouched
+    wind_speed_lut = numpy.minimum(wind_speed, 19)
+    interp = vradial_interpolator((wind_speed_lut.flatten(),
                                    relative_azimuth.flatten(),
                                    encoder_norm.flatten()))
     return numpy.reshape(interp, numpy.shape(encoder_norm))
@@ -133,7 +142,13 @@ def interp_model(o: xarray.Dataset, model: xarray.Dataset, bb: list,
                  arakawa: Optional[bool] = False) -> xarray.Dataset:
     if bb[1] > 180:
         o['lon'] = numpy.mod(o['lon'] + 360, 360)
-        model[var_lon] = numpy.mod(model[var_lon] + 360, 360)
+        # Put the model on [0, 360[ too; sort so that the longitude stays
+        # monotonic for the interpolation.
+        for var_lon in ('lon', 'lon_u', 'lon_v'):
+            if var_lon in model.coords and float(model[var_lon].min()) < 0:
+                new_lon = numpy.mod(model[var_lon] + 360, 360)
+                model = model.assign_coords({var_lon: new_lon})
+                model = model.sortby(var_lon)
     if asc is True:
         # _slice = slice(0, int(o.along_track.shape[0]/2))
         ind0 = 0
@@ -206,7 +221,7 @@ def error_on_swath(o, vradial_interpolator,
                    wind_dir: Optional[float] = 0) -> xarray.Dataset:
     if wind is None:
         wind_speed = wind_norm * numpy.ones(numpy.shape(o['encoder_fore']))
-        wind_dir = wind_dir * numpy.zeros(numpy.shape(o['encoder_fore']))
+        wind_dir = wind_dir * numpy.ones(numpy.shape(o['encoder_fore']))
     else:
         wind_speed = wind['norm'].data
         wind_dir = wind['direction'].data
@@ -230,19 +245,6 @@ def error_on_swath(o, vradial_interpolator,
                                ATTR_VARS['wind_direction']),
                   })
     return o
-
-
-def job_odysea(o, model, i, c, bb, pattern_out, asc):
-    oa_out = interp_model(o, model, bb, asc=True)
-    if oa_out is not None:
-        oa_out.to_netcdf(f'{pattern_out}_c_{c:02d}_p{i:03d}.nc', 'w')
-
-
-def alac2xy(uac: numpy.ndarray, ual: numpy.ndarray, angle: numpy.ndarray,
-            signu: float) -> Tuple[numpy.ndarray, numpy.ndarray]:
-    ux = signu * (uac * numpy.cos(angle) + ual * numpy.cos(angle + numpy.pi/2))
-    uy = signu * (uac * numpy.sin(angle) + ual * numpy.sin(angle + numpy.pi/2))
-    return ux, uy
 
 
 def xy2alac(ux: numpy.ndarray, uy: numpy.ndarray, angle: numpy.ndarray,
@@ -291,38 +293,6 @@ def make_oi(o: xarray.Dataset, signu: Optional[float] = 1,
     return o
 
 
-def make_uv(o: xarray.Dataset, signu: Optional[float] = 1) -> xarray.Dataset:
-    dic_in = {}
-    dic_out = {}
-    list_key = ('radial_angle_fore', 'radial_angle_aft', 'ur_fore', 'ur_aft',
-                'ur_nonoise_aft', 'ur_nonoise_fore', 'along_track', 'err_fore',
-                'err_aft', 'encoder_aft', 'encoder_fore',
-                'cross_track')
-    list_radial = ('ur', 'ur_nonoise', 'err')
-    for key in list_key:
-        dic_in[key] = o[key].data
-    for key in list_radial:
-        norm = numpy.sqrt(dic_in[f'{key}_fore']**2 + dic_in[f'{key}_aft']**2)
-        enc_angle = numpy.pi * 1 / 2 + numpy.deg2rad(dic_in['encoder_aft'])
-        dic_out[f'{key}_al'] = norm /2 /numpy.cos(enc_angle)
-        dic_out[f'{key}_ac'] = norm /2 /numpy.sin(enc_angle)
-
-    angle = angle_across(o['lon'].data, o['lat'].data)
-    # l2c_dic[key]['ac'][numpy.abs(grd['ac2']) < ac_thresh] = numpy.nan
-    for key in list_radial:
-        u_out = alac2xy(dic_out[f'{key}_ac'], dic_out[f'{key}_al'], angle, signu)
-        dic_out[f'{key}_northward'], dic_out[f'{key}_eastward'] = u_out
-    u_out = xy2alac(o['u_model'].data, o['v_model'].data, angle, signu)
-    dic_out['u_ac_model'], dic_out['u_al_model'] = u_out
-    for key in dic_out.keys():
-        dic_attr = {}
-        if key in ATTR_VARS.keys():
-            dic_attr = ATTR_VARS[key]
-        o = o.assign({key: (['along_track', 'cross_track'], dic_out[key],
-                            dic_attr)})
-    return o
-
-
 def generate_pass(params, i: int, c: int, o: xarray.Dataset,
                   model: xarray.Dataset, wind_data: xarray.Dataset,
                   vradial_interpolator: RegularGridInterpolator,
@@ -350,9 +320,7 @@ def generate_pass(params, i: int, c: int, o: xarray.Dataset,
         o_out = error_on_swath(o_out, vradial_interpolator,
                                wind=wind_o, wind_norm=params.wind_speed,
                                wind_dir=params.wind_dir)
-        #o_out = make_uv(o_out, signu=signu)
         o_out = make_oi(o_out, signu=signu)
-        #o_out = make_uv(o_out, signu=signu)
         file_out = os.path.join(params.path_out,
                                 f'{params.pattern_out}_c{c:03d}_p{i:03d}.nc')
         list_drop = ['creator_name', 'institution', 'err_fore', 'err_aft',
@@ -370,8 +338,6 @@ def generate_pass(params, i: int, c: int, o: xarray.Dataset,
                 if not key in listlight:
                     o_out = o_out.drop_vars(key, errors='ignore')
             listvar = listlight
-        for key in list_drop:
-            o_out.drop_vars(key, errors='ignore')
         listvar = list(o_out.keys())
         encoding = {}
         for key in listvar:
@@ -395,13 +361,15 @@ def generate_pass(params, i: int, c: int, o: xarray.Dataset,
         #    o_out.sample_time.attrs[key] = value
         #for key, value in metadata.COORDINATES['lon'].items():
         #    o_out.lon.attrs[key] = value
-        sample_time_dt = [(x - numpy.datetime64('1970-01-01'))/numpy.timedelta64(1, "s") for x in o_out['sample_time'].values.flatten()]
-        sample_time_dt = numpy.reshape(sample_time_dt, numpy.shape( o_out['sample_time'].values))
+        # seconds since 1970 for the first cell of each row
+        sample_time_dt = ((o_out['sample_time'].values[:, 0]
+                           - numpy.datetime64('1970-01-01'))
+                          / numpy.timedelta64(1, "s"))
         o_out = o_out.assign({'time': (['along_track'],
-                                       sample_time_dt[:, 0],
+                                       sample_time_dt,
                                        metadata.COORDINATES['sample_time'])})
         #o_out.sample_time.encoding['units'] = "Seconds since 1970-01-01 00:00:00"
-        o_out = o_out.drop('sample_time')
+        o_out = o_out.drop_vars('sample_time')
         _ = encoding.pop('sample_time')
         #print(encoding.keys())
         o_out.to_netcdf(file_out, 'w', format="NETCDF4", encoding=encoding)
@@ -424,6 +392,11 @@ def run(parameter_file:str, first_cycle: int, last_cycle: int):
     logger.debug(f'load configuration{params.config_file}')
     with open(params.config_file, 'r') as ymlfile:
         cfg = yaml.load(ymlfile, Loader=yaml.FullLoader)
+    missing = [k for k in ('NPASS', 'NSEC_CYCLE') if k not in cfg]
+    if missing:
+        raise KeyError(f'{", ".join(missing)} missing in configuration file '
+                       f'{params.config_file}')
+    drift_cycle = cfg.get('DRIFT_CYCLE', 0)
     wind_data = None
     if params.path_wind is not None:
         logger.debug('load wind')
@@ -433,17 +406,22 @@ def run(parameter_file:str, first_cycle: int, last_cycle: int):
                               dic_coord=params.dic_coord_wind,
                               arakawa=params.arakawa_wind)
     logger.debug(f'generate noise interpolator')
-    if os.path.exists(save_file):
+    use_saved = save_file is not None and os.path.exists(save_file)
+    dic = None
+    if use_saved:
+        dic = load_saved_swath(save_file)
         vradial_interpolator = dic['vradial_interpolator']
     else:
         vradial_interpolator = generate_interpolator(params.lut_fn,
                                                      key=params.sigma_vr)
     for cycle in range(first_cycle, last_cycle):
-        if os.path.exists(save_file):
-            import pickle
-            with open(save_file, 'rb') as f:
-                dic = pickle.load(f)
+        if use_saved:
+            # sample_time is shifted in place below, so each cycle needs a
+            # fresh copy of the saved orbits
+            if dic is None:
+                dic = load_saved_swath(save_file)
             yorbits = yield_orbit(dic['orbits'])
+            dic = None
         else:
             yorbits = load_orbit(params.orbit_file, params.config_file,
                                  params.start_time, params.end_time,
@@ -456,16 +434,21 @@ def run(parameter_file:str, first_cycle: int, last_cycle: int):
         # TODO re(params.start_time.year - params.stop_time.year)move tqdm for TREX 
         dtime = 0
         logger.debug(f'Process orbits from {start} to {stop}')
-        loop_orbit = itertools.islice(yorbits, start, stop, 1)
-        if logger.level < 40 :  # logging.error: 40
+        # A cycle is made of the pass numbers [start, stop[. Passes outside
+        # of the bounding box are numbered but not yielded, so stop on the
+        # pass number and not on the number of yielded passes.
+        loop_orbit = itertools.takewhile(
+            lambda o: o['number_of_pass'].data[0] < stop,
+            itertools.dropwhile(lambda o: o['number_of_pass'].data[0] < start,
+                                yorbits))
+        if logger.getEffectiveLevel() < logging.ERROR:
             loop_orbit = tqdm.tqdm(loop_orbit)
         logger.debug('Start processing orbit')
         for o in loop_orbit:
-            dtime = (cfg['NSEC_CYCLE'] - cfg['DRIFT_CYCLE'])* cycle
+            dtime = (cfg['NSEC_CYCLE'] - drift_cycle)* cycle
             total_pass = o['number_of_pass'].data[0]
             i = total_pass
             c = cycle
-            print(i, c)
             #o['lon'].values = o['lon'].values
             # - dlon_m /(111110 * numpy.cos(numpy.deg2rad(o['lat'])))
             o['sample_time'].values = o['sample_time'].values + numpy.timedelta64(abs(int(dtime)), 's')

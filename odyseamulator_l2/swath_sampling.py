@@ -8,11 +8,8 @@
 
 import xarray as xr
 import numpy as np
-import pandas as pd
 import yaml
-from scipy.interpolate import UnivariateSpline
 import datetime
-from pathlib import Path
 import os
 import importlib.resources as import_resources
 import logging
@@ -21,17 +18,16 @@ from odyseamulator_l2.coordinates import *
 from odyseamulator_l2 import utils
 from odyseamulator_l2 import metadata
 
-logger = logging.getLogger()
-handler = logging.StreamHandler()
-logger.addHandler(handler)
+logger = logging.getLogger(__name__)
 
 ATTR_GEO = metadata.GEOMETRY
 ATTR_COORD = metadata.COORDINATES
 
-def splineFactory(x, y, smoothing=.1):
-    spl = UnivariateSpline(x, y)
-    spl.set_smoothing_factor(smoothing)
-    return spl
+def utc_datetime(timestamp):
+    """Naive datetime in UTC from seconds since 1970-01-01."""
+    utc = datetime.datetime.fromtimestamp(float(timestamp),
+                                          datetime.timezone.utc)
+    return utc.replace(tzinfo=None)
 
 
 def getBearing(latitude, longitude):
@@ -46,6 +42,13 @@ def getBearing(latitude, longitude):
               * np.cos(longitude[d::] - longitude[0:-d]))
 
     t = np.arctan2(X, Y)
+    # no previous point for the first element: extrapolate it from the next
+    # two instead of leaving it at 0 (north)
+    if len(t) > 2:
+        dt = np.mod(t[2] - t[1] + np.pi, 2 * np.pi) - np.pi
+        t[0] = np.mod(t[1] - dt + np.pi, 2 * np.pi) - np.pi
+    elif len(t) > 1:
+        t[0] = t[1]
 
     return t
 
@@ -179,20 +182,20 @@ class OdyseaSwath:
             # the default fname needs the relative path to the installed dir
             from odyseamulator_l2 import orbit_files
 
-            try:
-                orbit_fname = os.path.join(import_resources.files(orbit_files),orbit_fname)
-            except:
-                # for some reason, sometimes import_resources retruns a mutliplexedpath instead of a string!
-                orbit_path = str(import_resources.files(orbit_files)).split("'")[1]
-                orbit_fname = os.path.join(orbit_path,orbit_fname)
+            # joinpath works whatever import_resources.files returns (a path
+            # or a MultiplexedPath)
+            orbit_fname = str(import_resources.files(orbit_files).joinpath(orbit_fname))
 
         if config_fname == 'wacm_sampling_config.py':
             # the default fname needs the relative path to the installed dir
             import odyseamulator_l2
-            config_fname = os.path.join(import_resources.files(odyseamulator_l2),config_fname)
+            config_fname = str(import_resources.files(odyseamulator_l2).joinpath(config_fname))
 
         self.loadOrbitXYZ(fn=orbit_fname, year_ref=year_ref, ecef=ecef,alt=alt)
         self.config_fname=config_fname
+        # read once here, not for each pass
+        with open(self.config_fname, 'r') as ymlfile:
+            self.cfg = yaml.load(ymlfile, Loader=yaml.FullLoader)
 
     def getOrbitSwath(self, orbit_x, orbit_y, orbit_z, orbit_time_stamp,
                       orbit_s, bounding_box=[-180, 180, -90, 90], pass_total=0,
@@ -205,9 +208,11 @@ class OdyseaSwath:
         coarse_s = orbit_s
 
 
-        with open(self.config_fname, 'r') as ymlfile:
-            cfg = yaml.load(ymlfile, Loader=yaml.FullLoader)
+        cfg = self.cfg
 
+        if 'ORBIT_HEIGHT' not in cfg:
+            raise KeyError('ORBIT_HEIGHT (km) missing in configuration file '
+                           f'{self.config_fname}')
         swath_width = cfg['SWATH_WIDTH']
 
         c_bins = np.arange(-swath_width/2, swath_width/2,
@@ -236,11 +241,11 @@ class OdyseaSwath:
         res = [np.nan * np.zeros((ns, nc)) for _ in range(0, 4)]
         slat, slon, sh, s_time = res
         sm = 0.2
-        pf_x_smoothed = splineFactory(platform_s, coarse_x, smoothing=sm)(s_pegs)
-        pf_y_smoothed = splineFactory(platform_s, coarse_y, smoothing=sm)(s_pegs)
-        pf_z_smoothed = splineFactory(platform_s, coarse_z,smoothing=sm)(s_pegs)
+        pf_x_smoothed = utils.splineFactory(platform_s, coarse_x, smoothing=sm)(s_pegs)
+        pf_y_smoothed = utils.splineFactory(platform_s, coarse_y, smoothing=sm)(s_pegs)
+        pf_z_smoothed = utils.splineFactory(platform_s, coarse_z,smoothing=sm)(s_pegs)
 
-        pf_time_smoothed = splineFactory(platform_s, time_stamp_vector,
+        pf_time_smoothed = utils.splineFactory(platform_s, time_stamp_vector,
                                          smoothing=sm)(s_pegs)
 
         res = ecef_to_llh(pf_x_smoothed, pf_y_smoothed, pf_z_smoothed)
@@ -266,8 +271,14 @@ class OdyseaSwath:
         urlon = bounding_box[1] + 10
         lllon = bounding_box[0] - 10
         mid = int(np.shape(slat)[1]/2)
+        # Longitude test done on the distance to the centre of the box, so
+        # that it does not depend on the longitude convention ([-180, 180] or
+        # [0, 360]) and works for a box that crosses the dateline.
+        lon_center = (lllon + urlon) / 2
+        lon_half_width = (urlon - lllon) / 2
+        dlon = np.mod(slon[:, mid] - lon_center + 180, 360) - 180
         sm_index = np.where((slat[:, mid] > lllat) & (slat[:, mid] < urlat)
-                             & (slon[:, mid] > lllon) & (slon[:, mid] < urlon))
+                             & (np.abs(dlon) < lon_half_width))
         if len(sm_index[0]) == 0:
             return None
         sample_time_track = s_time[sm_index[0], :]
@@ -311,10 +322,11 @@ class OdyseaSwath:
         sample_lat_track[nanmask] = -9999
         sample_lon_track[nanmask] = -9999
 
-        sample_time_track_dt = [np.datetime64('1970-01-01') + np.timedelta64(int(stt*1000),'ms') for stt in sample_time_track.flatten()]
-        sample_time_track_dt = np.reshape(sample_time_track_dt,
-                                          np.shape(sample_time_track)).astype('datetime64[s]')
-        print(sample_time_track_dt[:10, 0])
+        # seconds since 1970 -> datetime64, through milliseconds as integers
+        sample_time_ms = (sample_time_track * 1000).astype('int64')
+        sample_time_track_dt = (np.datetime64('1970-01-01', 'ms')
+                                + sample_time_ms.astype('timedelta64[ms]')
+                                ).astype('datetime64[s]')
 
         ds = ds.assign({'sample_time': ([ 'along_track', 'cross_track'],
                                         np.array(sample_time_track_dt),
@@ -341,9 +353,9 @@ class OdyseaSwath:
         ds.attrs['geospatial_lat_min'] = f'{lllat}N'
         ds.attrs['geospatial_lat_max'] = f'{urlat}N'
         ds.attrs['geospatial_lon_min'] = f'{lllon}E'
-        ds.attrs['geospatial_lon_max'] = f'{urlat}E'
-        ds.attrs['time_coverage_start'] = str(datetime.datetime.utcfromtimestamp(np.nanmin(sample_time_track[sample_time_track>0])))
-        ds.attrs['time_coverage_end']   = str(datetime.datetime.utcfromtimestamp(np.nanmax(sample_time_track)))
+        ds.attrs['geospatial_lon_max'] = f'{urlon}E'
+        ds.attrs['time_coverage_start'] = str(utc_datetime(np.nanmin(sample_time_track[sample_time_track>0])))
+        ds.attrs['time_coverage_end']   = str(utc_datetime(np.nanmax(sample_time_track)))
 
     #     ds.attrs['Height [km]'] = orbiter.orbit.a.value - 6378.135
     #     ds.attrs['Semi-major Axis [km]'] = orbiter.orbit.a.value
@@ -436,6 +448,13 @@ class OdyseaSwath:
 
         """
 
+        # The orbit time stamps are seconds since 1970-01-01 UTC. Naive
+        # datetimes are read as UTC (datetime.timestamp() would read them as
+        # local time and shift the window by the UTC offset of the machine).
+        if start_time.tzinfo is None:
+            start_time = start_time.replace(tzinfo=datetime.timezone.utc)
+        if end_time.tzinfo is None:
+            end_time = end_time.replace(tzinfo=datetime.timezone.utc)
         start_time = start_time.timestamp()
         end_time = end_time.timestamp()
 
@@ -499,11 +518,15 @@ class OdyseaSwath:
         sm = 0.2
         try:
             bearing = utils.splineFactory(orbit.along_track.values,bearing, smoothing=sm)(orbit.along_track.values)
-        except:
+        except Exception as exc:
+            # do not lose a pass silently
+            logger.warning('Pass %s skipped, the bearing could not be '
+                           'smoothed: %s',
+                           orbit['number_of_pass'].values[0], exc)
             return None
 
-        azimuth_fore =  utils.normalizeTo180((encoder_fore + bearing[:, np.newaxis]))
-        azimuth_aft =  utils.normalizeTo180((encoder_aft + bearing[:, np.newaxis]))
+        azimuth_fore =  utils.normalizeTo180((encoder_fore - bearing[:, np.newaxis]))
+        azimuth_aft =  utils.normalizeTo180((encoder_aft - bearing[:, np.newaxis]))
 
         orbit = orbit.assign({'encoder_fore': (['along_track', 'cross_track'],
                               encoder_fore, ATTR_GEO['encoder_fore']),

@@ -1,44 +1,34 @@
 import numpy
-from typing import Optional, Tuple
-
-
-def inversion(angle, uradial, dist: Optional[numpy.ndarray] = None,
-              resol: Optional[numpy.ndarray] = 5000) -> Tuple[float, float]:
-    H = numpy.zeros((len(angle), 2))
-    H[:, 0] = numpy.cos(angle)
-    H[:, 1] = numpy.sin(angle)
-    if dist is not None:
-        Ri = numpy.exp(-dist**2 / (0.5 * resol)**2)  # exp window
-        RiH = numpy.tile(Ri, (2, 1)).T * H
-    else:
-        RiH = H
-    M = numpy.dot(H.T, RiH)
-    if not numpy.linalg.det(M):
-        return None
-    Mi = numpy.linalg.inv(M)
-    eta_obs = numpy.dot(numpy.dot(Mi, RiH.T), uradial)
-    return eta_obs
+from typing import Optional
 
 
 def perform_oi_on_l3(obs: dict, listkey: list, desc: Optional[bool] = False
                      ) -> dict:
+    """Retrieve eastward and northward components from the fore and aft
+    radial components, on the whole swath at once.
+
+    For each cell this is the solution of
+        ur_fore = east * cos(angle_fore) + north * sin(angle_fore)
+        ur_aft  = east * cos(angle_aft)  + north * sin(angle_aft)
+    Cells where the two looks are (anti)parallel are set to NaN.
+    """
+    angle_fore = numpy.deg2rad(numpy.asarray(obs['radial_angle_fore'],
+                                             dtype='float64'))
+    angle_aft = numpy.deg2rad(numpy.asarray(obs['radial_angle_aft'],
+                                            dtype='float64'))
+    cos_fore, sin_fore = numpy.cos(angle_fore), numpy.sin(angle_fore)
+    cos_aft, sin_aft = numpy.cos(angle_aft), numpy.sin(angle_aft)
+    # determinant of H = [[cos_fore, sin_fore], [cos_aft, sin_aft]], this is
+    # sin(angle_aft - angle_fore)
+    det_h = cos_fore * sin_aft - sin_fore * cos_aft
+    singular = ~numpy.isfinite(det_h) | (det_h**2 < 1e-10)
+    det_h = numpy.where(singular, numpy.nan, det_h)
     dic_out = {}
     for key in listkey:
-        dic_out[f'{key}_northward'] = numpy.full(numpy.shape(obs[f'{key}_fore']),
-                                          fill_value=numpy.nan)
-        dic_out[f'{key}_eastward'] = numpy.full(numpy.shape(obs[f'{key}_fore']),
-                                          fill_value=numpy.nan)
-        # dic_out[key] = {'al': numpy.full(numpy.shape(obs[f'{key}_fore'])),
-        #                'ac': numpy.full(numpy.shape(obs[f'{key}_fore']))}
-    for i in range(len(obs['along_track'])):
-        for j in range(len(obs['cross_track'])):
-            rot = numpy.pi / 2
-            obs_angle = [numpy.deg2rad(rot + obs['radial_angle_fore'][i, j]),
-                         numpy.deg2rad(rot + obs['radial_angle_aft'][i, j])]
-            for key in listkey:
-                uradial = [obs[f'{key}_fore'][i, j], obs[f'{key}_aft'][i, j]]
-                eta = inversion(obs_angle, uradial, dist=None)
-                if eta is not None:
-                    dic_out[f'{key}_northward'][i, j] = eta[1]
-                    dic_out[f'{key}_eastward'][i, j] = eta[0]
+        ur_fore = numpy.asarray(obs[f'{key}_fore'], dtype='float64')
+        ur_aft = numpy.asarray(obs[f'{key}_aft'], dtype='float64')
+        dic_out[f'{key}_northward'] = (cos_fore * ur_aft
+                                       - cos_aft * ur_fore) / det_h
+        dic_out[f'{key}_eastward'] = (sin_aft * ur_fore
+                                      - sin_fore * ur_aft) / det_h
     return dic_out
